@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+identity.pem
+*.pem
+.pw
+contribution-proof.json
+records.jsonl
+technocore-did-starter/
