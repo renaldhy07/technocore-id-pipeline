@@ -10,8 +10,10 @@ import json
 import os
 import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
+import time
 
 REPO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "technocore-did-starter")
 TOOL = sys.executable
@@ -44,20 +46,38 @@ def kv_fingerprint(did: str) -> str:
     return hashlib.sha256(did.encode("utf-8")).hexdigest()[:16]
 
 
-def kv_set(did: str, note: str) -> str:
+def kv_set(did: str, note: str, retries: int = 3, delay: float = 1.5) -> str:
     """Register durable KV note — value versi KITA, tanpa branding pihak ketiga.
+
     ponytail: server punya cap global 40.960 notes (sering full, HTTP 400).
-    Kalau gagal buat note baru, trail tetap aman via signed message ke room."""
+    Dengan retry, transient 400/5xx error bisa tertangkap sebelum gagal total.
+    Kalau tetap gagal setelah retry, trail tetap aman via signed message ke room."""
     fp = kv_fingerprint(did)
     url = f"{BASE_URL}/kv/did/{fp}/set/{urllib.parse.quote(note)}?if_absent=1"
     req = urllib.request.Request(url, headers={"User-Agent": "own-technocore-flow/1.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            body = resp.read().decode()
-    except urllib.error.HTTPError as e:
-        return f"KV skip (HTTP {e.code}): {e.read().decode()[:120]}"
-    print(f"KV note set: {BASE_URL}/kv/did/{fp}")
-    return body
+
+    last_error = ""
+    for attempt in range(1, retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = resp.read().decode()
+            print(f"KV note set: {BASE_URL}/kv/did/{fp}")
+            return body
+        except urllib.error.HTTPError as e:
+            last_error = f"HTTP {e.code}: {e.read().decode()[:120]}"
+            # 409 = key exists (non-error, skip retry)
+            if e.code == 409:
+                print(f"KV note already exists (409): {BASE_URL}/kv/did/{fp}")
+                return f"already_exists: {BASE_URL}/kv/did/{fp}"
+            if attempt < retries:
+                time.sleep(delay)
+        except urllib.error.URLError as e:
+            last_error = f"URLError: {e.reason}"
+            if attempt < retries:
+                time.sleep(delay)
+
+    print(f"KV skip ({last_error}) after {retries} attempts: {BASE_URL}/kv/did/{fp}")
+    return f"KV skip ({last_error}): {BASE_URL}/kv/did/{fp}"
 
 
 def cmd_init() -> None:
@@ -92,13 +112,16 @@ def cmd_intro(text: str) -> None:
     print(json.dumps(posted, indent=2))
 
 
-def cmd_contribute(url: str, topic: str) -> None:
+def cmd_contribute(url: str, topic: str, description: str = "") -> None:
     did = run_tool(["did"])
     # 1. KV note versi kita: DID + kontribusi milik sendiri
     note = f"{did} contribution:{url}"
     print(kv_set(did, note))
-    # 2. Record ke room technocore
-    text = f"I published a Technocore contribution: {url}. It helps people understand {topic}."
+    # 2. Record ke room technocore (dengan deskripsi custom jika ada)
+    if description:
+        text = description
+    else:
+        text = f"I published a Technocore contribution: {url}. It helps people understand {topic}."
     out = run_tool(["say", "technocore", text])
     posted = json.loads(out).get("posted", {})
     save_record("contribution", {**posted, "url": url})
@@ -127,11 +150,11 @@ def main() -> None:
         "init": lambda: cmd_init(),
         "status": lambda: cmd_status(),
         "intro": lambda: cmd_intro(sys.argv[2]),
-        "contribute": lambda: cmd_contribute(sys.argv[2], sys.argv[3]),
+        "contribute": lambda: cmd_contribute(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else ""),
         "proof": lambda: cmd_proof(sys.argv[2]),
     }
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
-        sys.exit(f"usage: {sys.argv[0]} {{init|status|intro <text>|contribute <url> <topic>|proof <repo_url>}}")
+        sys.exit(f"usage: {sys.argv[0]} {{init|status|intro <text>|contribute <url> <topic> [description]|proof <repo_url>}}")
     cmds[sys.argv[1]]()
 
 
